@@ -25,6 +25,7 @@ use log::{debug, trace};
 use ssh_encoding::Encode;
 use tokio::sync::oneshot;
 
+use crate::channels::ChannelRef;
 use crate::cipher::OpeningKey;
 use crate::client::GexParams;
 use crate::kex::dh::groups::DhGroup;
@@ -333,6 +334,71 @@ impl Encrypted {
         } else {
             0
         }
+    }
+
+    pub(crate) fn debit_received(
+        &mut self,
+        id: ChannelId,
+        bytes: usize,
+    ) -> Result<(), crate::Error> {
+        if let Some(channel) = self.channels.get_mut(&id) {
+            let bytes = u32::try_from(bytes).map_err(|_| crate::Error::Inconsistent)?;
+            channel.sender_window_size = channel
+                .sender_window_size
+                .checked_sub(bytes)
+                .ok_or(crate::Error::Inconsistent)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn credit_consumed(
+        &mut self,
+        id: ChannelId,
+        bytes: u32,
+        maximum: u32,
+    ) -> Result<(), crate::Error> {
+        if let Some(channel) = self.channels.get_mut(&id) {
+            let available = channel
+                .sender_window_size
+                .checked_add(bytes)
+                .ok_or(crate::Error::Inconsistent)?;
+            if available > maximum {
+                return Err(crate::Error::Inconsistent);
+            }
+            push_packet!(self.write, {
+                self.write.push(msg::CHANNEL_WINDOW_ADJUST);
+                channel.recipient_channel.encode(&mut self.write)?;
+                bytes.encode(&mut self.write)?;
+            });
+            channel.sender_window_size = available;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_consumed_windows(
+        &mut self,
+        dirty_ids: &[ChannelId],
+        channels: &HashMap<ChannelId, ChannelRef>,
+        maximum: u32,
+    ) -> Result<(), crate::Error> {
+        for &id in dirty_ids {
+            let Some(credit) = channels
+                .get(&id)
+                .and_then(|channel| channel.receive.as_ref())
+            else {
+                continue;
+            };
+            let consumed = credit.take_flush();
+            if consumed > 0
+                && self
+                    .channels
+                    .get(&id)
+                    .is_some_and(|channel| !channel.locally_closed)
+            {
+                self.credit_consumed(id, consumed, maximum)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn adjust_window_size(
@@ -1002,6 +1068,105 @@ mod tests {
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
             pending_close,
+        }
+    }
+
+    mod consumption_window {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)] // Test fixtures and assertions.
+
+        use super::*;
+        use crate::channels::{ChannelRef, DirtyChannels};
+
+        #[test]
+        fn consumption_window_debit_rejects_peer_window_violation() {
+            let id = ChannelId(20);
+            let mut encrypted = test_encrypted();
+            encrypted.channels.insert(id, test_ready_channel(id, 42));
+
+            encrypted.debit_received(id, 1024).unwrap();
+            assert_eq!(encrypted.channels[&id].sender_window_size, 0);
+            assert!(matches!(
+                encrypted.debit_received(id, 1),
+                Err(crate::Error::Inconsistent)
+            ));
+            assert_eq!(encrypted.channels[&id].sender_window_size, 0);
+            assert!(encrypted.write.is_empty());
+        }
+
+        #[cfg(target_pointer_width = "64")]
+        #[test]
+        fn consumption_window_debit_rejects_unrepresentable_length() {
+            let id = ChannelId(21);
+            let mut encrypted = test_encrypted();
+            encrypted.channels.insert(id, test_ready_channel(id, 42));
+
+            assert!(matches!(
+                encrypted.debit_received(id, u32::MAX as usize + 1),
+                Err(crate::Error::Inconsistent)
+            ));
+            assert_eq!(encrypted.channels[&id].sender_window_size, 1024);
+        }
+
+        #[test]
+        fn consumption_window_credit_rejects_overflow_and_excess_credit() {
+            let id = ChannelId(22);
+            let mut encrypted = test_encrypted();
+            encrypted.channels.insert(id, test_ready_channel(id, 42));
+
+            assert!(matches!(
+                encrypted.credit_consumed(id, 1, 1024),
+                Err(crate::Error::Inconsistent)
+            ));
+            assert!(matches!(
+                encrypted.credit_consumed(id, u32::MAX, u32::MAX),
+                Err(crate::Error::Inconsistent)
+            ));
+            assert_eq!(encrypted.channels[&id].sender_window_size, 1024);
+            assert!(encrypted.write.is_empty());
+        }
+
+        #[test]
+        fn consumption_window_flush_batches_credit_and_ignores_closed_channels() {
+            let id = ChannelId(23);
+            let dirty = DirtyChannels::new();
+            let (channel_ref, _read_half, _) =
+                ChannelRef::inbound_consumption(id, &dirty, 1024, 1024);
+            let credit = channel_ref.receive.as_ref().unwrap().clone();
+            let channels = HashMap::from([(id, channel_ref)]);
+            let mut encrypted = test_encrypted();
+            encrypted.channels.insert(id, test_ready_channel(id, 42));
+
+            encrypted.debit_received(id, 512).unwrap();
+            credit.consume(256);
+            assert!(dirty.take_all().is_empty());
+            credit.consume(256);
+            encrypted
+                .flush_consumed_windows(&dirty.take_all(), &channels, 1024)
+                .unwrap();
+            assert_eq!(encrypted.channels[&id].sender_window_size, 1024);
+            assert_eq!(
+                packet_types(&encrypted.write),
+                vec![msg::CHANNEL_WINDOW_ADJUST]
+            );
+            encrypted
+                .flush_consumed_windows(&[id, id], &channels, 1024)
+                .unwrap();
+            assert_eq!(
+                packet_types(&encrypted.write),
+                vec![msg::CHANNEL_WINDOW_ADJUST]
+            );
+
+            encrypted.debit_received(id, 512).unwrap();
+            encrypted.channels.get_mut(&id).unwrap().locally_closed = true;
+            credit.consume_force(512);
+            encrypted
+                .flush_consumed_windows(&dirty.take_all(), &channels, 1024)
+                .unwrap();
+            assert_eq!(encrypted.channels[&id].sender_window_size, 512);
+            assert_eq!(
+                packet_types(&encrypted.write),
+                vec![msg::CHANNEL_WINDOW_ADJUST]
+            );
         }
     }
 

@@ -1,26 +1,34 @@
 use std::borrow::BorrowMut;
 use std::io;
 use std::pin::Pin;
-use std::task::{ready, Context, Poll};
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use tokio::io::AsyncRead;
 
 use super::{ChannelMsg, ChannelReadHalf};
+use crate::channels::ReceiveCredit;
 
 #[derive(Debug)]
 pub struct ChannelRx<R> {
     channel: R,
     buffer: Option<(ChannelMsg, usize)>,
+    receive: Option<Arc<ReceiveCredit>>,
 
     ext: Option<u32>,
     close_on_eof: bool,
 }
 
 impl<R> ChannelRx<R> {
-    pub fn new(channel: R, ext: Option<u32>) -> Self {
+    pub fn new(mut channel: R, ext: Option<u32>) -> Self
+    where
+        R: BorrowMut<ChannelReadHalf>,
+    {
+        let receive = channel.borrow_mut().receive.clone();
         Self {
             channel,
             buffer: None,
+            receive,
             ext,
             close_on_eof: false,
         }
@@ -34,11 +42,23 @@ impl<R> ChannelRx<R> {
         if read_half.eof_seen {
             read_half.close_inbound();
         }
+        let receive = read_half.receive.clone();
         Self {
             channel,
             buffer: None,
+            receive,
             ext,
             close_on_eof: true,
+        }
+    }
+}
+
+impl<R> Drop for ChannelRx<R> {
+    fn drop(&mut self) {
+        if let (Some(receive), Some((message, offset))) = (&self.receive, self.buffer.take())
+            && let ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } = message
+        {
+            receive.consume(data.len().saturating_sub(offset));
         }
     }
 }
@@ -62,7 +82,7 @@ where
         }
         let (msg, mut idx) = match self.buffer.take() {
             Some(msg) => msg,
-            None => match ready!(self.channel.borrow_mut().receiver.poll_recv(cx)) {
+            None => match ready!(self.channel.borrow_mut().poll_receive(cx)) {
                 Some(msg) => (msg, 0),
                 None => return Poll::Ready(Ok(())),
             },
@@ -76,6 +96,9 @@ where
                 #[allow(clippy::indexing_slicing)]
                 buf.put_slice(&data[idx..idx + readable]);
                 idx += readable;
+                if let Some(receive) = &self.receive {
+                    receive.consume(readable);
+                }
 
                 if idx != data.len() {
                     self.buffer = Some((msg, idx));
@@ -90,6 +113,9 @@ where
                 #[allow(clippy::indexing_slicing)]
                 buf.put_slice(&data[idx..idx + readable]);
                 idx += readable;
+                if let Some(receive) = &self.receive {
+                    receive.consume(readable);
+                }
 
                 if idx != data.len() {
                     self.buffer = Some((msg, idx));
@@ -110,6 +136,11 @@ where
                 Poll::Ready(Ok(()))
             }
             _ => {
+                if let ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } = &msg
+                    && let Some(receive) = &self.receive
+                {
+                    receive.consume(data.len().saturating_sub(idx));
+                }
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }

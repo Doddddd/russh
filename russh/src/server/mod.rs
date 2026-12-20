@@ -85,6 +85,9 @@ pub struct Config {
     pub maximum_packet_size: u32,
     /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream)
     pub channel_buffer_size: usize,
+    /// Controls when inbound channel receive-window credit is replenished.
+    /// Defaults to [`ReceiveWindowMode::OnReceipt`].
+    pub receive_window_mode: ReceiveWindowMode,
     /// Internal event buffer size
     pub event_buffer_size: usize,
     /// Lists of preferred algorithms.
@@ -118,6 +121,7 @@ impl Default for Config {
             window_size: 2097152,
             maximum_packet_size: 32768,
             channel_buffer_size: 100,
+            receive_window_mode: ReceiveWindowMode::OnReceipt,
             event_buffer_size: 10,
             limits: Limits::default(),
             preferred: Default::default(),
@@ -146,6 +150,7 @@ impl Debug for Config {
             .field("window_size", &self.window_size)
             .field("maximum_packet_size", &self.maximum_packet_size)
             .field("channel_buffer_size", &self.channel_buffer_size)
+            .field("receive_window_mode", &self.receive_window_mode)
             .field("event_buffer_size", &self.event_buffer_size)
             .field("limits", &self.limits)
             .field("preferred", &self.preferred)
@@ -499,6 +504,11 @@ pub trait Handler: Sized {
 
     /// Called when a data packet is received. A response can be
     /// written to the `response` argument.
+    ///
+    /// In [`ReceiveWindowMode::OnConsumption`] mode, this callback does not
+    /// return receive-window credit. Read the corresponding channel or drop
+    /// its [`crate::ChannelReadHalf`] if callbacks are the only consumer.
+    /// Channels opened directly via [`Session`] replenish on receipt.
     #[allow(unused_variables)]
     fn data(
         &mut self,
@@ -513,6 +523,11 @@ pub trait Handler: Sized {
     /// that this packet comes from stderr, other codes are not
     /// defined (see
     /// [RFC4254](https://tools.ietf.org/html/rfc4254#section-5.2)).
+    ///
+    /// In [`ReceiveWindowMode::OnConsumption`] mode, this callback does not
+    /// return receive-window credit. Read the corresponding channel or drop
+    /// its [`crate::ChannelReadHalf`] if callbacks are the only consumer.
+    /// Channels opened directly via [`Session`] replenish on receipt.
     #[allow(unused_variables)]
     fn extended_data(
         &mut self,
@@ -1129,10 +1144,14 @@ where
     let mut stream = SshRead::new(stream);
     let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (sender, receiver) = tokio::sync::mpsc::channel(config.event_buffer_size);
+    let dirty_channels = (config.receive_window_mode == ReceiveWindowMode::OnConsumption)
+        .then(crate::channels::DirtyChannels::new);
+    let consumption = dirty_channels.map(|dirty| (dirty, config.window_size));
     let handle = server::session::Handle {
         priority_sender,
         sender,
         channel_buffer_size: config.channel_buffer_size,
+        consumption,
     };
 
     let common = read_ssh_id(config, &mut stream).await?;

@@ -1,10 +1,10 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender};
-use tokio::sync::{oneshot, Mutex, Notify};
+use tokio::sync::{Mutex, Notify, oneshot};
 
 use crate::{ChannelId, ChannelOpenFailure, Error, Pty, Sig};
 
@@ -12,7 +12,10 @@ pub mod io;
 
 mod channel_ref;
 pub use channel_ref::ChannelRef;
-pub(crate) use channel_ref::OpenReplyOutcome;
+pub(crate) use channel_ref::{DirtyChannels, OpenReplyOutcome, ReceiveCredit};
+
+pub(crate) mod receive_queue;
+pub(crate) use receive_queue::{ReceiveQueue, ReceiveSender, receive_queue};
 
 mod channel_stream;
 pub use channel_stream::ChannelStream;
@@ -149,11 +152,17 @@ impl WindowSizeRef {
     }
 }
 
+pub(crate) enum ChannelInboundReceiver {
+    Mpsc(Receiver<ChannelMsg>),
+    Consumption(ReceiveQueue),
+}
+
 /// A handle to the reading part of a session channel.
 ///
 /// Allows you to read from a channel without borrowing the session
 pub struct ChannelReadHalf {
-    pub(crate) receiver: Receiver<ChannelMsg>,
+    pub(crate) inbound: ChannelInboundReceiver,
+    pub(crate) receive: Option<Arc<ReceiveCredit>>,
     // Keep EOF across temporary AsyncRead adapters without closing the message
     // receiver: ExitStatus and Close may still arrive after EOF.
     pub(crate) eof_seen: bool,
@@ -168,15 +177,38 @@ impl std::fmt::Debug for ChannelReadHalf {
 impl ChannelReadHalf {
     /// Awaits an incoming [`ChannelMsg`], this method returns [`None`] if the channel has been closed.
     pub async fn wait(&mut self) -> Option<ChannelMsg> {
-        let message = self.receiver.recv().await;
+        let message = match &mut self.inbound {
+            ChannelInboundReceiver::Mpsc(receiver) => receiver.recv().await,
+            ChannelInboundReceiver::Consumption(queue) => queue.recv().await,
+        };
         if matches!(message, Some(ChannelMsg::Eof)) {
             self.eof_seen = true;
+        }
+        if let (
+            Some(receive),
+            Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }),
+        ) = (&self.receive, &message)
+        {
+            receive.consume(data.len());
         }
         message
     }
 
     pub(crate) fn close_inbound(&mut self) {
-        self.receiver.close();
+        match &mut self.inbound {
+            ChannelInboundReceiver::Mpsc(receiver) => receiver.close(),
+            ChannelInboundReceiver::Consumption(queue) => queue.close(),
+        }
+    }
+
+    pub(crate) fn poll_receive(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<ChannelMsg>> {
+        match &mut self.inbound {
+            ChannelInboundReceiver::Mpsc(receiver) => receiver.poll_recv(context),
+            ChannelInboundReceiver::Consumption(queue) => queue.poll_recv(context),
+        }
     }
 
     /// Make a reader for the [`Channel`] to receive [`ChannelMsg::Data`]
@@ -361,11 +393,7 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
     }
 
     /// Send owned extended data to a channel without copying it into the `AsyncWrite` path.
-    pub async fn extended_data_bytes(
-        &self,
-        ext: u32,
-        data: impl Into<Bytes>,
-    ) -> Result<(), Error> {
+    pub async fn extended_data_bytes(&self, ext: u32, data: impl Into<Bytes>) -> Result<(), Error> {
         self.send_bytes(Some(ext), data.into()).await
     }
 
@@ -515,7 +543,11 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
     ) -> (Self, ChannelRef) {
         let (tx, rx) = tokio::sync::mpsc::channel(channel_buffer_size);
         let window_size = WindowSizeRef::new(window_size);
-        let read_half = ChannelReadHalf { receiver: rx, eof_seen: false };
+        let read_half = ChannelReadHalf {
+            inbound: ChannelInboundReceiver::Mpsc(rx),
+            receive: None,
+            eof_seen: false,
+        };
         let write_half = ChannelWriteHalf {
             id,
             sender,
@@ -531,6 +563,30 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
                 read_half,
             },
             channel_ref,
+        )
+    }
+
+    pub(crate) fn new_inbound_consumption(
+        id: ChannelId,
+        sender: Sender<S>,
+        max_packet_size: u32,
+        remote_window_size: u32,
+        dirty: &Arc<DirtyChannels>,
+        local_window_size: u32,
+    ) -> (Self, ChannelRef) {
+        let (reference, read_half, window_size) =
+            ChannelRef::inbound_consumption(id, dirty, local_window_size, remote_window_size);
+        (
+            Self {
+                read_half,
+                write_half: ChannelWriteHalf {
+                    id,
+                    sender,
+                    max_packet_size,
+                    window_size,
+                },
+            },
+            reference,
         )
     }
 
@@ -716,11 +772,7 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
     }
 
     /// Send owned extended data to a channel without copying it into the `AsyncWrite` path.
-    pub async fn extended_data_bytes(
-        &self,
-        ext: u32,
-        data: impl Into<Bytes>,
-    ) -> Result<(), Error> {
+    pub async fn extended_data_bytes(&self, ext: u32, data: impl Into<Bytes>) -> Result<(), Error> {
         self.write_half.extended_data_bytes(ext, data).await
     }
 
@@ -797,13 +849,15 @@ mod tests {
             priority_sender,
             confirmed_channel: None,
         };
-        assert!(open_tx
-            .send(ChannelMsg::Open {
-                id: ChannelId(42),
-                max_packet_size: 1024,
-                window_size: 1024,
-            })
-            .is_ok());
+        assert!(
+            open_tx
+                .send(ChannelMsg::Open {
+                    id: ChannelId(42),
+                    max_packet_size: 1024,
+                    window_size: 1024,
+                })
+                .is_ok()
+        );
 
         drop(guard);
 
@@ -816,7 +870,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_open_guard_closes_confirmation_while_window_is_locked() {
-        let (channel_ref, receiver, open_rx) = ChannelRef::pending(1);
+        let (channel_ref, read_half, open_rx) = ChannelRef::pending(1, None);
         let window_size = channel_ref.window_size().clone();
         let window_lock = window_size.value.lock().await;
         let (sender, _receiver) = mpsc::channel(1);
@@ -832,7 +886,7 @@ mod tests {
             OpenReplyOutcome::Delivered
         );
         let mut opening = Box::pin(Channel::<(ChannelId, ChannelMsg)>::wait_for_open(
-            ChannelReadHalf { receiver, eof_seen: false },
+            read_half,
             open_rx,
             &sender,
             priority_sender,
@@ -852,8 +906,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn reserve_writable_chunk_wakes_reliably_under_concurrent_close(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    async fn reserve_writable_chunk_wakes_reliably_under_concurrent_close()
+    -> Result<(), Box<dyn std::error::Error>> {
         for iteration in 0..128 {
             let window_size = WindowSizeRef::new(0);
             let (write_half, _receiver) = test_write_half(window_size.clone(), 1024);
@@ -1001,7 +1055,10 @@ mod tests {
         let (channel, _reference) =
             Channel::<(ChannelId, ChannelMsg)>::new(ChannelId(9), sender, 1024, 1024, 8);
 
-        channel.data_bytes(Bytes::from_static(b"channel")).await.unwrap();
+        channel
+            .data_bytes(Bytes::from_static(b"channel"))
+            .await
+            .unwrap();
 
         match receiver.recv().await.unwrap() {
             (ChannelId(9), ChannelMsg::Data { data }) => {

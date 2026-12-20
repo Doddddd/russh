@@ -573,7 +573,7 @@ impl Session {
                 // consumers waiting on `Channel::wait()` receive an explicit
                 // `ChannelMsg::Close` instead of just seeing `None`.
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    let _ = chan.send(ChannelMsg::Close).await;
+                    chan.deliver(ChannelMsg::Close).await?;
                 }
                 self.channels.remove(&channel_num);
                 client.channel_close(channel_num, self).await
@@ -587,7 +587,7 @@ impl Session {
                     return Ok(());
                 }
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    let _ = chan.send(ChannelMsg::Eof).await;
+                    chan.deliver(ChannelMsg::Eof).await?;
                 }
                 client.channel_eof(channel_num, self).await
             }
@@ -632,10 +632,17 @@ impl Session {
                 if self.common.is_locally_closed(channel_num) {
                     return Ok(());
                 }
+                let on_consumption = self.common.config.receive_window_mode
+                    == crate::ReceiveWindowMode::OnConsumption
+                    && self.channels.contains_key(&channel_num);
                 let target = self.common.config.window_size;
                 #[allow(clippy::collapsible_if)]
                 if let Some(ref mut enc) = self.common.encrypted {
-                    if enc.adjust_window_size(channel_num, &data, target)? {
+                    if on_consumption {
+                        if !data.is_empty() {
+                            enc.debit_received(channel_num, data.len())?;
+                        }
+                    } else if enc.adjust_window_size(channel_num, &data, target)? {
                         let next_window =
                             client.adjust_window(channel_num, self.target_window_size);
                         if next_window > 0 {
@@ -644,8 +651,11 @@ impl Session {
                     }
                 }
 
-                if let Some(chan) = self.channels.get(&channel_num) {
-                    let _ = chan.send(ChannelMsg::Data { data: data.clone() }).await;
+                if let Some(chan) = self.channels.get(&channel_num)
+                    && (!data.is_empty() || !on_consumption)
+                {
+                    chan.deliver(ChannelMsg::Data { data: data.clone() })
+                        .await?;
                 }
 
                 client.data(channel_num, &data, self).await
@@ -663,10 +673,17 @@ impl Session {
                 if self.common.is_locally_closed(channel_num) {
                     return Ok(());
                 }
+                let on_consumption = self.common.config.receive_window_mode
+                    == crate::ReceiveWindowMode::OnConsumption
+                    && self.channels.contains_key(&channel_num);
                 let target = self.common.config.window_size;
                 #[allow(clippy::collapsible_if)]
                 if let Some(ref mut enc) = self.common.encrypted {
-                    if enc.adjust_window_size(channel_num, &data, target)? {
+                    if on_consumption {
+                        if !data.is_empty() {
+                            enc.debit_received(channel_num, data.len())?;
+                        }
+                    } else if enc.adjust_window_size(channel_num, &data, target)? {
                         let next_window =
                             client.adjust_window(channel_num, self.target_window_size);
                         if next_window > 0 {
@@ -675,13 +692,14 @@ impl Session {
                     }
                 }
 
-                if let Some(chan) = self.channels.get(&channel_num) {
-                    let _ = chan
-                        .send(ChannelMsg::ExtendedData {
-                            ext: extended_code,
-                            data: data.clone(),
-                        })
-                        .await;
+                if let Some(chan) = self.channels.get(&channel_num)
+                    && (!data.is_empty() || !on_consumption)
+                {
+                    chan.deliver(ChannelMsg::ExtendedData {
+                        ext: extended_code,
+                        data: data.clone(),
+                    })
+                    .await?;
                 }
 
                 client
@@ -702,7 +720,7 @@ impl Session {
                         let client_can_do = map_err!(u8::decode(&mut r))? != 0;
                         map_err!(ensure_end(&r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan.send(ChannelMsg::XonXoff { client_can_do }).await;
+                            chan.deliver(ChannelMsg::XonXoff { client_can_do }).await?;
                         }
                         client.xon_xoff(channel_num, client_can_do, self).await
                     }
@@ -711,7 +729,7 @@ impl Session {
                         let exit_status = map_err!(u32::decode(&mut r))?;
                         map_err!(ensure_end(&r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan.send(ChannelMsg::ExitStatus { exit_status }).await;
+                            chan.deliver(ChannelMsg::ExitStatus { exit_status }).await?;
                         }
                         client.exit_status(channel_num, exit_status, self).await
                     }
@@ -724,14 +742,13 @@ impl Session {
                         let lang_tag = map_err!(String::decode(&mut r))?;
                         map_err!(ensure_end(&r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan
-                                .send(ChannelMsg::ExitSignal {
-                                    signal_name: signal_name.clone(),
-                                    core_dumped,
-                                    error_message: error_message.to_string(),
-                                    lang_tag: lang_tag.to_string(),
-                                })
-                                .await;
+                            chan.deliver(ChannelMsg::ExitSignal {
+                                signal_name: signal_name.clone(),
+                                core_dumped,
+                                error_message: error_message.to_string(),
+                                lang_tag: lang_tag.to_string(),
+                            })
+                            .await?;
                         }
                         client
                             .exit_signal(
@@ -811,10 +828,8 @@ impl Session {
                 }
                 if let Some(chan) = self.channels.get(&channel_num) {
                     chan.window_size().grow(amount).await;
-                    // Use try_send to avoid blocking the session loop when channel buffer is full.
-                    // WindowAdjusted is informational - the critical side effect (updating
-                    // WindowSizeRef and notifying ChannelTx) already happens in grow().
-                    let _ = chan.try_send(ChannelMsg::WindowAdjusted { new_size });
+                    chan.deliver(ChannelMsg::WindowAdjusted { new_size })
+                        .await?;
                 }
                 client.window_adjusted(channel_num, new_size, self).await
             }
@@ -866,7 +881,7 @@ impl Session {
                     return Ok(());
                 }
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    let _ = chan.send(ChannelMsg::Success).await;
+                    chan.deliver(ChannelMsg::Success).await?;
                 }
                 client.channel_success(channel_num, self).await
             }
@@ -878,7 +893,7 @@ impl Session {
                     return Ok(());
                 }
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    let _ = chan.send(ChannelMsg::Failure).await;
+                    chan.deliver(ChannelMsg::Failure).await?;
                 }
                 client.channel_failure(channel_num, self).await
             }
@@ -907,13 +922,24 @@ impl Session {
                     pending_close: false,
                 };
 
-                let (channel, channel_ref) = Channel::new(
-                    id,
-                    self.inbound_channel_sender.clone(),
-                    channel_params.recipient_maximum_packet_size,
-                    channel_params.recipient_window_size,
-                    self.common.config.channel_buffer_size,
-                );
+                let (channel, channel_ref) = if let Some(dirty) = &self.dirty_channels {
+                    Channel::new_inbound_consumption(
+                        id,
+                        self.inbound_channel_sender.clone(),
+                        channel_params.recipient_maximum_packet_size,
+                        channel_params.recipient_window_size,
+                        dirty,
+                        self.common.config.window_size,
+                    )
+                } else {
+                    Channel::new(
+                        id,
+                        self.inbound_channel_sender.clone(),
+                        channel_params.recipient_maximum_packet_size,
+                        channel_params.recipient_window_size,
+                        self.common.config.channel_buffer_size,
+                    )
+                };
 
                 let pending = crate::PendingChannelOpen {
                     recipient_channel: msg.recipient_channel,

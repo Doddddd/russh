@@ -594,12 +594,8 @@ mod tests {
         // Same key, signed as rsa-sha2-256.
         let mut session = test_auth_session();
         let mut handler = Recorder::default();
-        let packet = publickey_signed_packet_as(
-            "alice",
-            private,
-            "rsa-sha2-256",
-            Some(HashAlg::Sha256),
-        );
+        let packet =
+            publickey_signed_packet_as("alice", private, "rsa-sha2-256", Some(HashAlg::Sha256));
         session.process_packet(&mut handler, &packet).await.unwrap();
         assert_eq!(
             handler.calls,
@@ -663,12 +659,8 @@ mod tests {
 
         let mut session = test_auth_session();
         let mut handler = NoSha1::default();
-        let packet = publickey_signed_packet_as(
-            "alice",
-            private,
-            "rsa-sha2-256",
-            Some(HashAlg::Sha256),
-        );
+        let packet =
+            publickey_signed_packet_as("alice", private, "rsa-sha2-256", Some(HashAlg::Sha256));
         session.process_packet(&mut handler, &packet).await.unwrap();
         assert!(handler.authenticated, "rsa-sha2-256 was refused");
     }
@@ -736,7 +728,10 @@ mod tests {
         2u32.encode(&mut failure).unwrap();
         "".encode(&mut failure).unwrap();
         "".encode(&mut failure).unwrap();
-        session.process_packet(&mut handler, &failure).await.unwrap();
+        session
+            .process_packet(&mut handler, &failure)
+            .await
+            .unwrap();
         assert!(
             session.common.is_established_channel(channel),
             "CHANNEL_OPEN_FAILURE removed an established channel"
@@ -758,7 +753,9 @@ mod tests {
             .process_packet(&mut handler, &confirmation)
             .await
             .unwrap();
-        session.data(channel, Bytes::from_static(b"queued")).unwrap();
+        session
+            .data(channel, Bytes::from_static(b"queued"))
+            .unwrap();
         assert!(session.common.has_any_pending_data());
 
         let mut close = vec![msg::CHANNEL_CLOSE];
@@ -776,7 +773,10 @@ mod tests {
         exec.push(0);
         "true".encode(&mut exec).unwrap();
         session.process_packet(&mut handler, &exec).await.unwrap();
-        assert!(!handler.exec_called, "exec_request fired after channel_close");
+        assert!(
+            !handler.exec_called,
+            "exec_request fired after channel_close"
+        );
     }
 
     #[derive(Default)]
@@ -907,6 +907,7 @@ mod tests {
             priority_sender,
             sender,
             channel_buffer_size: config.channel_buffer_size,
+            consumption: None,
         };
 
         Session {
@@ -1540,7 +1541,7 @@ impl Session {
                 // consumers waiting on `Channel::wait()` receive an explicit
                 // `ChannelMsg::Close` instead of just seeing `None`.
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    chan.send(ChannelMsg::Close).await.unwrap_or(())
+                    chan.deliver(ChannelMsg::Close).await?;
                 }
                 self.channels.remove(&channel_num);
                 debug!("handler.channel_close {channel_num:?}");
@@ -1553,7 +1554,7 @@ impl Session {
                     return Ok(());
                 }
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    chan.send(ChannelMsg::Eof).await.unwrap_or(())
+                    chan.deliver(ChannelMsg::Eof).await?;
                 }
                 debug!("handler.channel_eof {channel_num:?}");
                 handler.channel_eof(channel_num, self).await
@@ -1575,11 +1576,18 @@ impl Session {
                 trace!("handler.data {ext:?} {channel_num:?}");
                 let data = map_err!(Bytes::decode(r))?;
                 map_err!(ensure_end(r))?;
+                let on_consumption = self.common.config.receive_window_mode
+                    == ReceiveWindowMode::OnConsumption
+                    && self.channels.contains_key(&channel_num);
                 let target = self.target_window_size;
 
                 #[allow(clippy::collapsible_if)]
                 if let Some(ref mut enc) = self.common.encrypted {
-                    if enc.adjust_window_size(channel_num, &data, target)? {
+                    if on_consumption {
+                        if !data.is_empty() {
+                            enc.debit_received(channel_num, data.len())?;
+                        }
+                    } else if enc.adjust_window_size(channel_num, &data, target)? {
                         let window = handler.adjust_window(channel_num, self.target_window_size);
                         if window > 0 {
                             self.target_window_size = window
@@ -1588,20 +1596,22 @@ impl Session {
                 }
                 self.flush()?;
                 if let Some(ext) = ext {
-                    if let Some(chan) = self.channels.get(&channel_num) {
-                        chan.send(ChannelMsg::ExtendedData {
+                    if let Some(chan) = self.channels.get(&channel_num)
+                        && (!data.is_empty() || !on_consumption)
+                    {
+                        chan.deliver(ChannelMsg::ExtendedData {
                             ext,
                             data: data.clone(),
                         })
-                        .await
-                        .unwrap_or(())
+                        .await?;
                     }
                     handler.extended_data(channel_num, ext, &data, self).await
                 } else {
-                    if let Some(chan) = self.channels.get(&channel_num) {
-                        chan.send(ChannelMsg::Data { data: data.clone() })
-                            .await
-                            .unwrap_or(())
+                    if let Some(chan) = self.channels.get(&channel_num)
+                        && (!data.is_empty() || !on_consumption)
+                    {
+                        chan.deliver(ChannelMsg::Data { data: data.clone() })
+                            .await?;
                     }
                     handler.data(channel_num, &data, self).await
                 }
@@ -1634,10 +1644,8 @@ impl Session {
                 }
                 if let Some(chan) = self.channels.get(&channel_num) {
                     chan.window_size().grow(amount).await;
-                    // Use try_send to avoid blocking the session loop when channel buffer is full.
-                    // WindowAdjusted is informational - the critical side effect (updating
-                    // WindowSizeRef and notifying ChannelTx) already happens in grow().
-                    let _ = chan.try_send(ChannelMsg::WindowAdjusted { new_size });
+                    chan.deliver(ChannelMsg::WindowAdjusted { new_size })
+                        .await?;
                 }
                 debug!("handler.window_adjusted {channel_num:?}");
                 handler.window_adjusted(channel_num, new_size, self).await
@@ -1756,17 +1764,16 @@ impl Session {
                             // not be passed on as if the client had sent it.
                             #[allow(clippy::indexing_slicing)] // `i <= modes.len()` checked above
                             let terminal_modes = modes[..i].to_vec();
-                            let _ = chan
-                                .send(ChannelMsg::RequestPty {
-                                    want_reply: true,
-                                    term: term.clone(),
-                                    col_width,
-                                    row_height,
-                                    pix_width,
-                                    pix_height,
-                                    terminal_modes,
-                                })
-                                .await;
+                            chan.deliver(ChannelMsg::RequestPty {
+                                want_reply: true,
+                                term: term.clone(),
+                                col_width,
+                                row_height,
+                                pix_width,
+                                pix_height,
+                                terminal_modes,
+                            })
+                            .await?;
                         }
 
                         debug!("handler.pty_request {channel_num:?}");
@@ -1792,15 +1799,14 @@ impl Session {
                         map_err!(ensure_end(r))?;
 
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan
-                                .send(ChannelMsg::RequestX11 {
-                                    want_reply: true,
-                                    single_connection,
-                                    x11_authentication_cookie: x11_auth_cookie.clone(),
-                                    x11_authentication_protocol: x11_auth_protocol.clone(),
-                                    x11_screen_number,
-                                })
-                                .await;
+                            chan.deliver(ChannelMsg::RequestX11 {
+                                want_reply: true,
+                                single_connection,
+                                x11_authentication_cookie: x11_auth_cookie.clone(),
+                                x11_authentication_protocol: x11_auth_protocol.clone(),
+                                x11_screen_number,
+                            })
+                            .await?;
                         }
                         debug!("handler.x11_request {channel_num:?}");
                         handler
@@ -1820,13 +1826,12 @@ impl Session {
                         map_err!(ensure_end(r))?;
 
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan
-                                .send(ChannelMsg::SetEnv {
-                                    want_reply: true,
-                                    variable_name: env_variable.clone(),
-                                    variable_value: env_value.clone(),
-                                })
-                                .await;
+                            chan.deliver(ChannelMsg::SetEnv {
+                                want_reply: true,
+                                variable_name: env_variable.clone(),
+                                variable_value: env_value.clone(),
+                            })
+                            .await?;
                         }
 
                         debug!("handler.env_request {channel_num:?}");
@@ -1837,9 +1842,8 @@ impl Session {
                     "shell" => {
                         map_err!(ensure_end(r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan
-                                .send(ChannelMsg::RequestShell { want_reply: true })
-                                .await;
+                            chan.deliver(ChannelMsg::RequestShell { want_reply: true })
+                                .await?;
                         }
                         debug!("handler.shell_request {channel_num:?}");
                         handler.shell_request(channel_num, self).await
@@ -1847,9 +1851,8 @@ impl Session {
                     "auth-agent-req@openssh.com" => {
                         map_err!(ensure_end(r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan
-                                .send(ChannelMsg::AgentForward { want_reply: true })
-                                .await;
+                            chan.deliver(ChannelMsg::AgentForward { want_reply: true })
+                                .await?;
                         }
                         debug!("handler.agent_request {channel_num:?}");
 
@@ -1865,12 +1868,11 @@ impl Session {
                         let req = map_err!(Bytes::decode(r))?;
                         map_err!(ensure_end(r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan
-                                .send(ChannelMsg::Exec {
-                                    want_reply: true,
-                                    command: req.to_vec(),
-                                })
-                                .await;
+                            chan.deliver(ChannelMsg::Exec {
+                                want_reply: true,
+                                command: req.to_vec(),
+                            })
+                            .await?;
                         }
                         debug!("handler.exec_request {channel_num:?}");
                         handler.exec_request(channel_num, &req, self).await
@@ -1880,12 +1882,11 @@ impl Session {
                         map_err!(ensure_end(r))?;
 
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan
-                                .send(ChannelMsg::RequestSubsystem {
-                                    want_reply: true,
-                                    name: name.clone(),
-                                })
-                                .await;
+                            chan.deliver(ChannelMsg::RequestSubsystem {
+                                want_reply: true,
+                                name: name.clone(),
+                            })
+                            .await?;
                         }
                         debug!("handler.subsystem_request {channel_num:?}");
                         handler.subsystem_request(channel_num, &name, self).await
@@ -1898,14 +1899,13 @@ impl Session {
                         map_err!(ensure_end(r))?;
 
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan
-                                .send(ChannelMsg::WindowChange {
-                                    col_width,
-                                    row_height,
-                                    pix_width,
-                                    pix_height,
-                                })
-                                .await;
+                            chan.deliver(ChannelMsg::WindowChange {
+                                col_width,
+                                row_height,
+                                pix_width,
+                                pix_height,
+                            })
+                            .await?;
                         }
 
                         debug!("handler.window_change {channel_num:?}");
@@ -1924,11 +1924,10 @@ impl Session {
                         let signal = Sig::from_name(&map_err!(String::decode(r))?);
                         map_err!(ensure_end(r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            chan.send(ChannelMsg::Signal {
+                            chan.deliver(ChannelMsg::Signal {
                                 signal: signal.clone(),
                             })
-                            .await
-                            .unwrap_or(())
+                            .await?;
                         }
                         debug!("handler.signal {channel_num:?} {signal:?}");
                         handler.signal(channel_num, signal, self).await
@@ -2148,13 +2147,25 @@ impl Session {
             pending_close: false,
         };
 
-        let (channel, channel_ref) = Channel::new(
-            sender_channel,
-            self.sender.sender.clone(),
-            channel_params.recipient_maximum_packet_size,
-            channel_params.recipient_window_size,
-            self.common.config.channel_buffer_size,
-        );
+        let (channel, channel_ref) =
+            if let Some((dirty, local_window_size)) = &self.sender.consumption {
+                Channel::new_inbound_consumption(
+                    sender_channel,
+                    self.sender.sender.clone(),
+                    channel_params.recipient_maximum_packet_size,
+                    channel_params.recipient_window_size,
+                    dirty,
+                    *local_window_size,
+                )
+            } else {
+                Channel::new(
+                    sender_channel,
+                    self.sender.sender.clone(),
+                    channel_params.recipient_maximum_packet_size,
+                    channel_params.recipient_window_size,
+                    self.common.config.channel_buffer_size,
+                )
+            };
 
         let pending = PendingChannelOpen {
             recipient_channel: msg.recipient_channel,
