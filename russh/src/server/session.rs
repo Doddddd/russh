@@ -10,7 +10,7 @@ use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::channels::{Channel, ChannelMsg, ChannelReadHalf, ChannelRef};
+use crate::channels::{Channel, ChannelMsg, ChannelRef, DirtyChannels};
 use crate::helpers::NameList;
 use crate::kex::{EXTENSION_SUPPORT_AS_CLIENT, KexCause, SessionKexState};
 use crate::{ChannelOpenFailure, map_err, msg};
@@ -112,6 +112,7 @@ pub struct Handle {
     pub(crate) priority_sender: UnboundedSender<Msg>,
     pub(crate) sender: Sender<Msg>,
     pub(crate) channel_buffer_size: usize,
+    pub(crate) consumption: Option<(Arc<DirtyChannels>, u32)>,
 }
 
 impl Handle {
@@ -245,7 +246,12 @@ impl Handle {
     /// confirmed that it allows agent forwarding. See
     /// [PROTOCOL.agent](https://datatracker.ietf.org/doc/html/draft-miller-ssh-agent).
     pub async fn channel_open_agent(&self) -> Result<Channel<Msg>, Error> {
-        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(
+            self.channel_buffer_size,
+            self.consumption
+                .as_ref()
+                .map(|(dirty, window)| (dirty, *window)),
+        );
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -254,7 +260,7 @@ impl Handle {
             .map_err(|_| Error::SendError)?;
 
         Channel::wait_for_open(
-            ChannelReadHalf { receiver, eof_seen: false },
+            receiver,
             open_rx,
             &self.sender,
             self.priority_sender.clone(),
@@ -269,7 +275,12 @@ impl Handle {
     /// usable when it's confirmed by the server, as indicated by the
     /// `confirmed` field of the corresponding `Channel`.
     pub async fn channel_open_session(&self) -> Result<Channel<Msg>, Error> {
-        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(
+            self.channel_buffer_size,
+            self.consumption
+                .as_ref()
+                .map(|(dirty, window)| (dirty, *window)),
+        );
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -278,7 +289,7 @@ impl Handle {
             .map_err(|_| Error::SendError)?;
 
         Channel::wait_for_open(
-            ChannelReadHalf { receiver, eof_seen: false },
+            receiver,
             open_rx,
             &self.sender,
             self.priority_sender.clone(),
@@ -299,7 +310,12 @@ impl Handle {
         originator_address: B,
         originator_port: u32,
     ) -> Result<Channel<Msg>, Error> {
-        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(
+            self.channel_buffer_size,
+            self.consumption
+                .as_ref()
+                .map(|(dirty, window)| (dirty, *window)),
+        );
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -313,7 +329,7 @@ impl Handle {
             .await
             .map_err(|_| Error::SendError)?;
         Channel::wait_for_open(
-            ChannelReadHalf { receiver, eof_seen: false },
+            receiver,
             open_rx,
             &self.sender,
             self.priority_sender.clone(),
@@ -327,7 +343,12 @@ impl Handle {
         &self,
         socket_path: A,
     ) -> Result<Channel<Msg>, Error> {
-        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(
+            self.channel_buffer_size,
+            self.consumption
+                .as_ref()
+                .map(|(dirty, window)| (dirty, *window)),
+        );
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -338,7 +359,7 @@ impl Handle {
             .await
             .map_err(|_| Error::SendError)?;
         Channel::wait_for_open(
-            ChannelReadHalf { receiver, eof_seen: false },
+            receiver,
             open_rx,
             &self.sender,
             self.priority_sender.clone(),
@@ -354,7 +375,12 @@ impl Handle {
         originator_address: B,
         originator_port: u32,
     ) -> Result<Channel<Msg>, Error> {
-        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(
+            self.channel_buffer_size,
+            self.consumption
+                .as_ref()
+                .map(|(dirty, window)| (dirty, *window)),
+        );
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -368,7 +394,7 @@ impl Handle {
             .await
             .map_err(|_| Error::SendError)?;
         Channel::wait_for_open(
-            ChannelReadHalf { receiver, eof_seen: false },
+            receiver,
             open_rx,
             &self.sender,
             self.priority_sender.clone(),
@@ -381,7 +407,12 @@ impl Handle {
         &self,
         server_socket_path: A,
     ) -> Result<Channel<Msg>, Error> {
-        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(
+            self.channel_buffer_size,
+            self.consumption
+                .as_ref()
+                .map(|(dirty, window)| (dirty, *window)),
+        );
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -392,7 +423,7 @@ impl Handle {
             .await
             .map_err(|_| Error::SendError)?;
         Channel::wait_for_open(
-            ChannelReadHalf { receiver, eof_seen: false },
+            receiver,
             open_rx,
             &self.sender,
             self.priority_sender.clone(),
@@ -406,7 +437,12 @@ impl Handle {
         originator_address: A,
         originator_port: u32,
     ) -> Result<Channel<Msg>, Error> {
-        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(
+            self.channel_buffer_size,
+            self.consumption
+                .as_ref()
+                .map(|(dirty, window)| (dirty, *window)),
+        );
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -418,7 +454,7 @@ impl Handle {
             .await
             .map_err(|_| Error::SendError)?;
         Channel::wait_for_open(
-            ChannelReadHalf { receiver, eof_seen: false },
+            receiver,
             open_rx,
             &self.sender,
             self.priority_sender.clone(),
@@ -535,12 +571,14 @@ impl Session {
             Msg::ChannelOpenAgent { channel_ref } => {
                 if !channel_ref.is_open_cancelled() {
                     let id = self.channel_open_agent()?;
+                    channel_ref.bind_channel_id(id);
                     self.channels.insert(id, channel_ref);
                 }
             }
             Msg::ChannelOpenSession { channel_ref } => {
                 if !channel_ref.is_open_cancelled() {
                     let id = self.channel_open_session()?;
+                    channel_ref.bind_channel_id(id);
                     self.channels.insert(id, channel_ref);
                 }
             }
@@ -558,6 +596,7 @@ impl Session {
                         &originator_address,
                         originator_port,
                     )?;
+                    channel_ref.bind_channel_id(id);
                     self.channels.insert(id, channel_ref);
                 }
             }
@@ -567,6 +606,7 @@ impl Session {
             } => {
                 if !channel_ref.is_open_cancelled() {
                     let id = self.channel_open_direct_streamlocal(&socket_path)?;
+                    channel_ref.bind_channel_id(id);
                     self.channels.insert(id, channel_ref);
                 }
             }
@@ -584,6 +624,7 @@ impl Session {
                         &originator_address,
                         originator_port,
                     )?;
+                    channel_ref.bind_channel_id(id);
                     self.channels.insert(id, channel_ref);
                 }
             }
@@ -593,6 +634,7 @@ impl Session {
             } => {
                 if !channel_ref.is_open_cancelled() {
                     let id = self.channel_open_forwarded_streamlocal(&server_socket_path)?;
+                    channel_ref.bind_channel_id(id);
                     self.channels.insert(id, channel_ref);
                 }
             }
@@ -603,6 +645,7 @@ impl Session {
             } => {
                 if !channel_ref.is_open_cancelled() {
                     let id = self.channel_open_x11(&originator_address, originator_port)?;
+                    channel_ref.bind_channel_id(id);
                     self.channels.insert(id, channel_ref);
                 }
             }
@@ -671,11 +714,18 @@ impl Session {
         let reading = start_reading(stream_read, buffer, opening_cipher);
         pin!(reading);
         let mut is_reading = None;
+        let dirty_channels = self
+            .sender
+            .consumption
+            .as_ref()
+            .map(|(dirty, _)| dirty.clone());
 
         #[allow(clippy::panic)] // false positive in macro
         while !self.common.disconnected {
             self.common.received_data = false;
             let mut sent_keepalive = false;
+            let mut had_outbound_activity = false;
+            let mut skip_inactivity_reset = false;
 
             // Drain messages already queued on the session channel (e.g. shell
             // output pushed via `Handle::data()` from a spawned task) before
@@ -707,6 +757,7 @@ impl Session {
                     }
                 }
                 if drained > 0 {
+                    had_outbound_activity = true;
                     self.flush()?;
                     crate::flush_or_timeout(
                         &mut self.common.packet_writer,
@@ -725,6 +776,13 @@ impl Session {
             pin!(rekey_timer);
 
             tokio::select! {
+                () = future_or_pending(dirty_channels.as_deref(), DirtyChannels::notified), if !self.kex.active() => {
+                    skip_inactivity_reset = !had_outbound_activity;
+                    if let (Some(dirty), Some(enc)) = (dirty_channels.as_deref(), self.common.encrypted.as_mut()) {
+                        let dirty_ids = dirty.take_all();
+                        enc.flush_consumed_windows(&dirty_ids, &self.channels, self.common.config.window_size)?;
+                    }
+                }
                 r = &mut reading => {
                     let (stream_read, mut buffer, mut opening_cipher) = match r {
                         Ok((_, stream_read, buffer, opening_cipher)) => (stream_read, buffer, opening_cipher),
@@ -842,6 +900,7 @@ impl Session {
                 sleep.as_mut().reset(tokio::time::Instant::now() + d);
             }
             if !sent_keepalive
+                && !skip_inactivity_reset
                 && let (futures::future::Either::Right(ref mut sleep), Some(d)) = (
                     inactivity_timer.as_mut().as_pin_mut(),
                     self.common.config.inactivity_timeout,
@@ -1655,6 +1714,7 @@ mod tests {
             priority_sender,
             sender,
             channel_buffer_size: config.channel_buffer_size,
+            consumption: None,
         };
 
         Session {
@@ -1710,7 +1770,7 @@ mod tests {
         let mut session = authenticated_session();
 
         for kind in 0..7 {
-            let (channel_ref, _receiver, open_rx) = ChannelRef::pending(1);
+            let (channel_ref, _receiver, open_rx) = ChannelRef::pending(1, None);
             drop(open_rx);
             let message = match kind {
                 0 => Msg::ChannelOpenAgent { channel_ref },
@@ -1805,7 +1865,10 @@ mod tests {
     #[test]
     fn limit_triggered_rekey_waits_for_authentication() {
         let mut session = authenticated_session();
-        allow_rekey(&mut session, crate::Limits::new(0, 0, Duration::from_secs(3600)));
+        allow_rekey(
+            &mut session,
+            crate::Limits::new(0, 0, Duration::from_secs(3600)),
+        );
         let enc = session.common.encrypted.as_mut().unwrap();
         enc.state = EncryptedState::WaitingAuthServiceRequest {
             accepted: false,
@@ -1814,7 +1877,10 @@ mod tests {
         enc.server_compression = Compression::ZlibOpenSSH;
 
         session.flush().unwrap();
-        assert!(!session.kex.active(), "write limit hit before authentication");
+        assert!(
+            !session.kex.active(),
+            "write limit hit before authentication"
+        );
         assert_eq!(session.rekey_time_remaining(), None);
 
         // USERAUTH_SUCCESS has been flushed; the next peer packet would

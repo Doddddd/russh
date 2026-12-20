@@ -7,7 +7,7 @@ use anyhow::Context as _;
 use bytes::Bytes;
 use russh::keys::PublicKeyOrCertificate;
 use russh::server::{self, Auth};
-use russh::{Channel, ChannelId, ChannelMsg, Disconnect, Error, client};
+use russh::{Channel, ChannelId, ChannelMsg, Disconnect, Error, ReceiveWindowMode, client};
 use ssh_key::PrivateKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
@@ -40,7 +40,22 @@ impl Connection {
         server_window: u32,
         probe: Option<CloseProbe>,
     ) -> anyhow::Result<Self> {
-        Self::with_options(client_window, server_window, 16, probe).await
+        Self::with_mode(
+            client_window,
+            server_window,
+            probe,
+            ReceiveWindowMode::default(),
+        )
+        .await
+    }
+
+    async fn with_mode(
+        client_window: u32,
+        server_window: u32,
+        probe: Option<CloseProbe>,
+        receive_window_mode: ReceiveWindowMode,
+    ) -> anyhow::Result<Self> {
+        Self::with_options(client_window, server_window, 16, probe, receive_window_mode).await
     }
 
     async fn with_options(
@@ -48,6 +63,7 @@ impl Connection {
         server_window: u32,
         client_channel_buffer_size: usize,
         probe: Option<CloseProbe>,
+        receive_window_mode: ReceiveWindowMode,
     ) -> anyhow::Result<Self> {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (incoming_tx, incoming) = mpsc::channel(16);
@@ -62,6 +78,7 @@ impl Connection {
                     ssh_key::Algorithm::Ed25519,
                 )?],
                 window_size: server_window,
+                receive_window_mode,
                 maximum_packet_size: WINDOW,
                 channel_buffer_size: 16,
                 ..Default::default()
@@ -82,6 +99,7 @@ impl Connection {
         let mut client = client::connect_stream(
             Arc::new(client::Config {
                 window_size: client_window,
+                receive_window_mode,
                 maximum_packet_size: WINDOW,
                 channel_buffer_size: client_channel_buffer_size,
                 ..Default::default()
@@ -626,16 +644,22 @@ where
 #[tokio::test]
 async fn eof_survives_channel_read_adapter_changes() -> anyhow::Result<()> {
     timeout(BOUND, async {
-        let mut connection = Connection::new(WINDOW, WINDOW).await?;
-        for observe_by_wait in [false, true] {
-            for into_stream in [false, true] {
-                let (client, server) = connection.direct_channels().await?;
-                check_eof_read_adapters(client, server, observe_by_wait, into_stream).await?;
-                let (client, server) = connection.direct_channels().await?;
-                check_eof_read_adapters(server, client, observe_by_wait, into_stream).await?;
+        for mode in [
+            ReceiveWindowMode::OnReceipt,
+            ReceiveWindowMode::OnConsumption,
+        ] {
+            let mut connection = Connection::with_mode(WINDOW, WINDOW, None, mode).await?;
+            for observe_by_wait in [false, true] {
+                for into_stream in [false, true] {
+                    let (client, server) = connection.direct_channels().await?;
+                    check_eof_read_adapters(client, server, observe_by_wait, into_stream).await?;
+                    let (client, server) = connection.direct_channels().await?;
+                    check_eof_read_adapters(server, client, observe_by_wait, into_stream).await?;
+                }
             }
+            connection.finish().await?;
         }
-        connection.finish().await
+        Ok(())
     })
     .await
     .context("a recreated channel reader forgot the half-open peer's EOF")?
@@ -644,25 +668,31 @@ async fn eof_survives_channel_read_adapter_changes() -> anyhow::Result<()> {
 #[tokio::test]
 async fn recreated_reader_preserves_post_eof_exit_status_and_close() -> anyhow::Result<()> {
     timeout(BOUND, async {
-        let mut connection = Connection::new(WINDOW, WINDOW).await?;
-        for observe_by_wait in [false, true] {
-            let (mut client, server) = connection.direct_channels().await?;
-            server.eof().await?;
-            if observe_by_wait {
-                assert!(matches!(client.wait().await, Some(ChannelMsg::Eof)));
-            } else {
-                client.make_reader().read_to_end(&mut Vec::new()).await?;
+        for mode in [
+            ReceiveWindowMode::OnReceipt,
+            ReceiveWindowMode::OnConsumption,
+        ] {
+            let mut connection = Connection::with_mode(WINDOW, WINDOW, None, mode).await?;
+            for observe_by_wait in [false, true] {
+                let (mut client, server) = connection.direct_channels().await?;
+                server.eof().await?;
+                if observe_by_wait {
+                    assert!(matches!(client.wait().await, Some(ChannelMsg::Eof)));
+                } else {
+                    client.make_reader().read_to_end(&mut Vec::new()).await?;
+                }
+                server.exit_status(7).await?;
+                server.close().await?;
+                assert_eq!(client.make_reader().read(&mut [0u8; 1]).await?, 0);
+                assert!(matches!(
+                    client.wait().await,
+                    Some(ChannelMsg::ExitStatus { exit_status: 7 })
+                ));
+                assert!(matches!(client.wait().await, Some(ChannelMsg::Close)));
             }
-            server.exit_status(7).await?;
-            server.close().await?;
-            assert_eq!(client.make_reader().read(&mut [0u8; 1]).await?, 0);
-            assert!(matches!(
-                client.wait().await,
-                Some(ChannelMsg::ExitStatus { exit_status: 7 })
-            ));
-            assert!(matches!(client.wait().await, Some(ChannelMsg::Close)));
+            connection.finish().await?;
         }
-        connection.finish().await
+        Ok(())
     })
     .await
     .context("a recreated reader consumed post-EOF exit status or close")?
@@ -671,30 +701,36 @@ async fn recreated_reader_preserves_post_eof_exit_status_and_close() -> anyhow::
 #[tokio::test]
 async fn channel_stream_eof_with_buffer_size_one_does_not_block_session() -> anyhow::Result<()> {
     timeout(BOUND, async {
-        let mut connection = Connection::with_options(WINDOW, WINDOW, 1, None).await?;
-        let (client, server) = connection.direct_channels().await?;
-        let mut stream = client.into_stream();
-        server.eof().await?;
-        let mut data = Vec::new();
-        stream.read_to_end(&mut data).await?;
-        assert!(data.is_empty());
+        for mode in [
+            ReceiveWindowMode::OnReceipt,
+            ReceiveWindowMode::OnConsumption,
+        ] {
+            let mut connection = Connection::with_options(WINDOW, WINDOW, 1, None, mode).await?;
+            let (client, server) = connection.direct_channels().await?;
+            let mut stream = client.into_stream();
+            server.eof().await?;
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data).await?;
+            assert!(data.is_empty());
 
-        // Keep `stream` alive after EOF while the peer sends ExitStatus and Close.
-        server.exit_status(0).await?;
-        server.close().await?;
-        assert_eq!(stream.read(&mut [0u8; 1]).await?, 0);
+            // Keep `stream` alive after EOF while the peer sends ExitStatus and Close.
+            server.exit_status(0).await?;
+            server.close().await?;
+            assert_eq!(stream.read(&mut [0u8; 1]).await?, 0);
 
-        // Prove the shared SSH session event loop is still responsive.
-        connection.client.send_ping().await?;
-        let (mut sibling, server_sibling) = connection.direct_channels().await?;
-        server_sibling.data_bytes(ACK).await?;
-        server_sibling.eof().await?;
-        let mut ack = Vec::new();
-        sibling.make_reader().read_to_end(&mut ack).await?;
-        assert_eq!(ack, ACK);
+            // Prove the shared SSH session event loop is still responsive.
+            connection.client.send_ping().await?;
+            let (mut sibling, server_sibling) = connection.direct_channels().await?;
+            server_sibling.data_bytes(ACK).await?;
+            server_sibling.eof().await?;
+            let mut ack = Vec::new();
+            sibling.make_reader().read_to_end(&mut ack).await?;
+            assert_eq!(ack, ACK);
 
-        drop(stream);
-        connection.finish().await
+            drop(stream);
+            connection.finish().await?;
+        }
+        Ok(())
     })
     .await
     .context("ChannelStream EOF left inbound queue open and blocked the session loop")?
@@ -704,39 +740,45 @@ async fn channel_stream_eof_with_buffer_size_one_does_not_block_session() -> any
 async fn into_stream_after_observed_eof_with_buffer_size_one_does_not_block_session()
 -> anyhow::Result<()> {
     timeout(BOUND, async {
-        let mut connection = Connection::with_options(WINDOW, WINDOW, 1, None).await?;
-        for observe_by_wait in [false, true] {
-            for poll_stream in [false, true] {
-                let (mut client, server) = connection.direct_channels().await?;
-                server.eof().await?;
-                if observe_by_wait {
-                    assert!(matches!(client.wait().await, Some(ChannelMsg::Eof)));
-                } else {
-                    client.make_reader().read_to_end(&mut Vec::new()).await?;
+        for mode in [
+            ReceiveWindowMode::OnReceipt,
+            ReceiveWindowMode::OnConsumption,
+        ] {
+            let mut connection = Connection::with_options(WINDOW, WINDOW, 1, None, mode).await?;
+            for observe_by_wait in [false, true] {
+                for poll_stream in [false, true] {
+                    let (mut client, server) = connection.direct_channels().await?;
+                    server.eof().await?;
+                    if observe_by_wait {
+                        assert!(matches!(client.wait().await, Some(ChannelMsg::Eof)));
+                    } else {
+                        client.make_reader().read_to_end(&mut Vec::new()).await?;
+                    }
+
+                    let mut stream = client.into_stream();
+                    if poll_stream {
+                        assert_eq!(stream.read(&mut [0u8; 1]).await?, 0);
+                    }
+
+                    // Keep `stream` alive after EOF while the peer sends ExitStatus and Close.
+                    server.exit_status(0).await?;
+                    server.close().await?;
+
+                    // Prove the shared SSH session event loop is still responsive.
+                    connection.client.send_ping().await?;
+                    let (mut sibling, server_sibling) = connection.direct_channels().await?;
+                    server_sibling.data_bytes(ACK).await?;
+                    server_sibling.eof().await?;
+                    let mut ack = Vec::new();
+                    sibling.make_reader().read_to_end(&mut ack).await?;
+                    assert_eq!(ack, ACK);
+
+                    drop(stream);
                 }
-
-                let mut stream = client.into_stream();
-                if poll_stream {
-                    assert_eq!(stream.read(&mut [0u8; 1]).await?, 0);
-                }
-
-                // Keep `stream` alive after EOF while the peer sends ExitStatus and Close.
-                server.exit_status(0).await?;
-                server.close().await?;
-
-                // Prove the shared SSH session event loop is still responsive.
-                connection.client.send_ping().await?;
-                let (mut sibling, server_sibling) = connection.direct_channels().await?;
-                server_sibling.data_bytes(ACK).await?;
-                server_sibling.eof().await?;
-                let mut ack = Vec::new();
-                sibling.make_reader().read_to_end(&mut ack).await?;
-                assert_eq!(ack, ACK);
-
-                drop(stream);
             }
+            connection.finish().await?;
         }
-        connection.finish().await
+        Ok(())
     })
     .await
     .context("into_stream after observed EOF left inbound queue open and blocked the session")?

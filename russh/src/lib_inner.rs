@@ -62,6 +62,31 @@ macro_rules! push_packet {
 mod channels;
 pub use channels::{Channel, ChannelMsg, ChannelReadHalf, ChannelStream, ChannelWriteHalf};
 
+/// Controls when a channel's inbound SSH flow-control receive window is replenished.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReceiveWindowMode {
+    /// Replenish the receive window as soon as encrypted packets arrive
+    /// (default). Uses `Config::channel_buffer_size` and invokes
+    /// `Handler::adjust_window`.
+    #[default]
+    OnReceipt,
+    /// Replenish the receive window only after the channel's reader consumes
+    /// bytes via [`ChannelReadHalf::wait`] or `AsyncRead`.
+    ///
+    /// Inbound messages are buffered in a per-channel bounded queue so a slow
+    /// reader cannot stall sibling channels. `CHANNEL_WINDOW_ADJUST` messages
+    /// are batched at half-window thresholds. `Config::channel_buffer_size`
+    /// and `Handler::adjust_window` do not apply in this mode.
+    ///
+    /// Applications consuming data exclusively through `Handler::data` /
+    /// `Handler::extended_data` callbacks should drop the channel's
+    /// [`ChannelReadHalf`] so queued bytes are discarded and credited
+    /// automatically. Channels opened directly via `Session::channel_open_*`
+    /// have no read half and continue to replenish on receipt.
+    OnConsumption,
+}
+
 mod parsing;
 mod session;
 

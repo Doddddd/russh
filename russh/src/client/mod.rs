@@ -58,7 +58,7 @@ use tokio::sync::oneshot;
 
 pub use crate::auth::AuthResult;
 use crate::cert::PublicKeyOrCertificate;
-use crate::channels::{Channel, ChannelMsg, ChannelReadHalf, ChannelRef};
+use crate::channels::{Channel, ChannelMsg, ChannelRef, DirtyChannels};
 use crate::cipher::{self, OpeningKey, clear};
 use crate::kex::{KexAlgorithmImplementor, KexCause, KexProgress, SessionKexState};
 use crate::keys::PrivateKeyWithHashAlg;
@@ -67,8 +67,8 @@ use crate::session::{CommonSession, EncryptedState, GlobalRequestResponse, NewKe
 use crate::ssh_read::SshRead;
 use crate::sshbuffer::{IncomingSshPacket, PacketWriter, SSHBuffer, SshId};
 use crate::{
-    ChannelId, ChannelOpenFailure, CryptoVec, Disconnect, Error, Limits, MethodSet, Sig, auth,
-    map_err, msg, negotiation,
+    ChannelId, ChannelOpenFailure, CryptoVec, Disconnect, Error, Limits, MethodSet,
+    ReceiveWindowMode, Sig, auth, map_err, msg, negotiation,
 };
 
 mod encrypted;
@@ -90,6 +90,7 @@ pub struct Session {
     receiver: Receiver<Msg>,
     sender: UnboundedSender<Reply>,
     channels: HashMap<ChannelId, ChannelRef>,
+    dirty_channels: Option<Arc<DirtyChannels>>,
     target_window_size: u32,
     pending_reads: Vec<Vec<u8>>,
     pending_len: u32,
@@ -318,6 +319,7 @@ pub struct Handle<H: Handler> {
     receiver: UnboundedReceiver<Reply>,
     join: russh_util::runtime::JoinHandle<Result<(), H::Error>>,
     channel_buffer_size: usize,
+    consumption: Option<(Arc<DirtyChannels>, u32)>,
     agent_session_binding: Option<crate::keys::agent::AgentSessionBinding>,
 }
 
@@ -828,7 +830,12 @@ impl<H: Handler> Handle<H> {
     /// usable when it's confirmed by the server, as indicated by the
     /// `confirmed` field of the corresponding `Channel`.
     pub async fn channel_open_session(&self) -> Result<Channel<Msg>, crate::Error> {
-        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(
+            self.channel_buffer_size,
+            self.consumption
+                .as_ref()
+                .map(|(dirty, window)| (dirty, *window)),
+        );
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -836,7 +843,7 @@ impl<H: Handler> Handle<H> {
             .await
             .map_err(|_| crate::Error::SendError)?;
         Channel::wait_for_open(
-            ChannelReadHalf { receiver, eof_seen: false },
+            receiver,
             open_rx,
             &self.sender,
             self.priority_sender.clone(),
@@ -851,7 +858,12 @@ impl<H: Handler> Handle<H> {
         originator_address: A,
         originator_port: u32,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(
+            self.channel_buffer_size,
+            self.consumption
+                .as_ref()
+                .map(|(dirty, window)| (dirty, *window)),
+        );
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -863,7 +875,7 @@ impl<H: Handler> Handle<H> {
             .await
             .map_err(|_| crate::Error::SendError)?;
         Channel::wait_for_open(
-            ChannelReadHalf { receiver, eof_seen: false },
+            receiver,
             open_rx,
             &self.sender,
             self.priority_sender.clone(),
@@ -887,7 +899,12 @@ impl<H: Handler> Handle<H> {
         originator_address: B,
         originator_port: u32,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(
+            self.channel_buffer_size,
+            self.consumption
+                .as_ref()
+                .map(|(dirty, window)| (dirty, *window)),
+        );
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -901,7 +918,7 @@ impl<H: Handler> Handle<H> {
             .await
             .map_err(|_| crate::Error::SendError)?;
         Channel::wait_for_open(
-            ChannelReadHalf { receiver, eof_seen: false },
+            receiver,
             open_rx,
             &self.sender,
             self.priority_sender.clone(),
@@ -914,7 +931,12 @@ impl<H: Handler> Handle<H> {
         &self,
         socket_path: S,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(
+            self.channel_buffer_size,
+            self.consumption
+                .as_ref()
+                .map(|(dirty, window)| (dirty, *window)),
+        );
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -925,7 +947,7 @@ impl<H: Handler> Handle<H> {
             .await
             .map_err(|_| crate::Error::SendError)?;
         Channel::wait_for_open(
-            ChannelReadHalf { receiver, eof_seen: false },
+            receiver,
             open_rx,
             &self.sender,
             self.priority_sender.clone(),
@@ -1265,6 +1287,10 @@ where
     session.begin_rekey()?;
     let (kex_done_signal, kex_done_signal_rx) = oneshot::channel();
     let priority_sender = session.priority_sender.clone();
+    let consumption = session
+        .dirty_channels
+        .as_ref()
+        .map(|dirty| (dirty.clone(), session.common.config.window_size));
     let join = russh_util::runtime::spawn(session.run(stream, handler, Some(kex_done_signal)));
 
     let agent_session_binding = match kex_done_signal_rx.await {
@@ -1284,6 +1310,7 @@ where
         receiver: handle_receiver,
         join,
         channel_buffer_size,
+        consumption,
         agent_session_binding,
     })
 }
@@ -1327,8 +1354,12 @@ impl Session {
     ) -> Self {
         let (priority_sender, priority_receiver) = unbounded_channel();
         let (inbound_channel_sender, inbound_channel_receiver) = channel(10);
+        let dirty_channels = (common.config.receive_window_mode
+            == ReceiveWindowMode::OnConsumption)
+            .then(DirtyChannels::new);
         Self {
             common,
+            dirty_channels,
             receiver,
             sender,
             kex: SessionKexState::Idle,
@@ -1425,6 +1456,7 @@ impl Session {
 
         let reading = start_reading(stream_read, buffer, opening_cipher);
         pin!(reading);
+        let dirty_channels = self.dirty_channels.clone();
 
         #[allow(clippy::panic)] // false positive in select! macro
         while !self.common.disconnected {
@@ -1432,6 +1464,7 @@ impl Session {
             // Set whenever the keepalive timer elapses, even if no keepalive
             // could be sent yet, so that the timer is always re-armed below.
             let mut keepalive_elapsed = false;
+            let mut skip_inactivity_reset = false;
             // Keep reading the network for window adjustments, but leave
             // application output in its bounded receivers while a channel is
             // window-blocked.
@@ -1440,6 +1473,13 @@ impl Session {
                 crate::future_or_pending(self.rekey_time_remaining(), tokio::time::sleep);
             pin!(rekey_timer);
             tokio::select! {
+                () = crate::future_or_pending(dirty_channels.as_deref(), DirtyChannels::notified), if !self.kex.active() => {
+                    skip_inactivity_reset = true;
+                    if let (Some(dirty), Some(enc)) = (dirty_channels.as_deref(), self.common.encrypted.as_mut()) {
+                        let dirty_ids = dirty.take_all();
+                        enc.flush_consumed_windows(&dirty_ids, &self.channels, self.common.config.window_size)?;
+                    }
+                }
                 r = &mut reading => {
                     let (stream_read, mut buffer, mut opening_cipher) = match r {
                         Ok((_, stream_read, buffer, opening_cipher)) => (stream_read, buffer, opening_cipher),
@@ -1583,6 +1623,7 @@ impl Session {
                 sleep.as_mut().reset(tokio::time::Instant::now() + d);
             }
             if !keepalive_elapsed
+                && !skip_inactivity_reset
                 && let (futures::future::Either::Right(ref mut sleep), Some(d)) = (
                     inactivity_timer.as_mut().as_pin_mut(),
                     self.common.config.inactivity_timeout,
@@ -1661,6 +1702,7 @@ impl Session {
             Msg::ChannelOpenSession { channel_ref } => {
                 if !channel_ref.is_open_cancelled() {
                     let id = self.channel_open_session()?;
+                    channel_ref.bind_channel_id(id);
                     self.channels.insert(id, channel_ref);
                 }
             }
@@ -1671,6 +1713,7 @@ impl Session {
             } => {
                 if !channel_ref.is_open_cancelled() {
                     let id = self.channel_open_x11(&originator_address, originator_port)?;
+                    channel_ref.bind_channel_id(id);
                     self.channels.insert(id, channel_ref);
                 }
             }
@@ -1688,6 +1731,7 @@ impl Session {
                         &originator_address,
                         originator_port,
                     )?;
+                    channel_ref.bind_channel_id(id);
                     self.channels.insert(id, channel_ref);
                 }
             }
@@ -1697,6 +1741,7 @@ impl Session {
             } => {
                 if !channel_ref.is_open_cancelled() {
                     let id = self.channel_open_direct_streamlocal(&socket_path)?;
+                    channel_ref.bind_channel_id(id);
                     self.channels.insert(id, channel_ref);
                 }
             }
@@ -2232,7 +2277,7 @@ mod tests {
             .state = EncryptedState::Authenticated;
 
         for kind in 0..4 {
-            let (channel_ref, _receiver, open_rx) = ChannelRef::pending(1);
+            let (channel_ref, _receiver, open_rx) = ChannelRef::pending(1, None);
             drop(open_rx);
             let message = match kind {
                 0 => Msg::ChannelOpenSession { channel_ref },
@@ -2385,12 +2430,20 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert!(session
-            .process_packet(&mut TestHandler, &packet)
-            .await
-            .is_err());
+        assert!(
+            session
+                .process_packet(&mut TestHandler, &packet)
+                .await
+                .is_err()
+        );
         assert_eq!(
-            session.common.encrypted.as_ref().unwrap().received_extensions.len(),
+            session
+                .common
+                .encrypted
+                .as_ref()
+                .unwrap()
+                .received_extensions
+                .len(),
             2
         );
     }
@@ -2476,10 +2529,16 @@ mod tests {
     #[test]
     fn limit_triggered_rekey_waits_for_authentication() {
         let (mut session, _sender, _replies) = keyboard_interactive_session();
-        allow_rekey(&mut session, crate::Limits::new(0, 0, Duration::from_secs(3600)));
+        allow_rekey(
+            &mut session,
+            crate::Limits::new(0, 0, Duration::from_secs(3600)),
+        );
 
         session.flush().unwrap();
-        assert!(!session.kex.active(), "write limit hit before authentication");
+        assert!(
+            !session.kex.active(),
+            "write limit hit before authentication"
+        );
         assert_eq!(session.rekey_time_remaining(), None);
 
         session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
@@ -2840,6 +2899,9 @@ pub struct Config {
     pub maximum_packet_size: u32,
     /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream)
     pub channel_buffer_size: usize,
+    /// Controls when inbound channel receive-window credit is replenished.
+    /// Defaults to [`ReceiveWindowMode::OnReceipt`].
+    pub receive_window_mode: ReceiveWindowMode,
     /// Lists of preferred algorithms.
     pub preferred: negotiation::Preferred,
     /// Time after which the connection is garbage-collected.
@@ -2869,6 +2931,7 @@ impl Default for Config {
             window_size: 2097152,
             maximum_packet_size: 32768,
             channel_buffer_size: 100,
+            receive_window_mode: ReceiveWindowMode::OnReceipt,
             preferred: Default::default(),
             inactivity_timeout: None,
             keepalive_interval: None,
@@ -3189,7 +3252,14 @@ pub trait Handler: Sized + Send {
         }
     }
 
-    /// Called when the server sends us data. The `extended_code`
+    /// Called when the server sends us data.
+    ///
+    /// In [`ReceiveWindowMode::OnConsumption`] mode, this callback does not
+    /// return receive-window credit. Read the corresponding channel or drop
+    /// its [`crate::ChannelReadHalf`] if callbacks are the only consumer.
+    /// Channels opened directly via [`Session`] replenish on receipt.
+    ///
+    /// The `extended_code`
     /// parameter is a stream identifier, `None` is usually the
     /// standard output, and `Some(1)` is the standard error. See
     /// [RFC4254](https://tools.ietf.org/html/rfc4254#section-5.2).
@@ -3203,7 +3273,14 @@ pub trait Handler: Sized + Send {
         async { Ok(()) }
     }
 
-    /// Called when the server sends us data. The `extended_code`
+    /// Called when the server sends us data.
+    ///
+    /// In [`ReceiveWindowMode::OnConsumption`] mode, this callback does not
+    /// return receive-window credit. Read the corresponding channel or drop
+    /// its [`crate::ChannelReadHalf`] if callbacks are the only consumer.
+    /// Channels opened directly via [`Session`] replenish on receipt.
+    ///
+    /// The `extended_code`
     /// parameter is a stream identifier, `None` is usually the
     /// standard output, and `Some(1)` is the standard error. See
     /// [RFC4254](https://tools.ietf.org/html/rfc4254#section-5.2).
